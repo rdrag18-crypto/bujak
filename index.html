@@ -83,6 +83,7 @@ body.title header,body.title footer{visibility:hidden}
   <div class="st-bot">
     <button class="go" id="st-play">Graj</button>
     <div class="st-row"><button id="st-week">🌸 Kwiat tygodnia</button><button id="st-menu">🪴 Szklarnia i kolory</button></div>
+    <div class="st-foot" id="st-note"></div>
     <div class="st-foot" id="st-foot"></div>
     <div class="st-foot" id="st-ios"></div>
   </div>
@@ -169,6 +170,33 @@ function genLevel(n,o){
 }
 /*LOGIC-END*/
 
+/*SYNC-START*/
+/* ===== synchronizacja: czysta logika (testy: tests/sync_test.js) ===== */
+function parseCode(search){
+  const m=/[?&]t=([^&#]*)/.exec(search||'');
+  return m&&/^[A-Za-z0-9_-]{16,64}$/.test(m[1])?m[1]:null;
+}
+function validSave(s){
+  return !!s&&typeof s==='object'&&!Array.isArray(s)&&Number.isFinite(s.frontier)&&s.frontier>=1
+    &&Array.isArray(s.skipped)&&Array.isArray(s.trophies)&&Array.isArray(s.pals);
+}
+function isEmptySave(s){
+  return !validSave(s)||(s.frontier<=1&&s.skipped.length===0&&s.trophies.length===0);
+}
+/* kto wygrywa przy scalaniu: 'local' | 'remote' | 'none'; remis i uszkodzony zapis zdalny rozstrzygają się bezpiecznie */
+function pickProgress(local,remote){
+  const l=validSave(local)&&!isEmptySave(local),r=validSave(remote)&&!isEmptySave(remote);
+  if(!l&&!r)return 'none';
+  if(!r)return 'local';
+  if(!l)return 'remote';
+  return local.frontier>remote.frontier?'local':'remote';
+}
+function buildRpcRequest(cfg,fn,args){
+  return{url:cfg.url.replace(/\/+$/,'')+'/rest/v1/rpc/'+fn,
+    init:{method:'POST',headers:{apikey:cfg.key,'Content-Type':'application/json'},body:JSON.stringify(args)}};
+}
+/*SYNC-END*/
+
 /* ===== dane: kwiaty tygodnia ===== */
 const FLOWERS=[
  {nm:'Słonecznik',n:16,h:48,s:95,l:52,len:.38,wid:.1,o:.62,cr:.42,cc:'#5a3a1a',fact:'Młode słoneczniki podążają za Słońcem w ciągu dnia. Ziarna w tarczy układają się w spirale, których liczby pasują do ciągu Fibonacciego.'},
@@ -201,7 +229,74 @@ const defSave=()=>({drops:10,frontier:1,skipped:[],pals:[0],pal:0,trophies:[],bo
 let S=defSave();
 try{const j=JSON.parse(localStorage.getItem(KEY));if(j&&typeof j==='object')S=Object.assign(defSave(),j)
   else{const o=parseInt(localStorage.getItem('bujak_lvl'),10);if(o>0)S.frontier=o}}catch(e){}
-function save(){try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}}
+function save(){try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}syncPush()}
+
+/* ===== zapis na serwerze (tylko z kodem testera; bez kodu zero zapytań) ===== */
+const SB={url:'https://xtdbcplorgrcadatgbnv.supabase.co',key:'sb_publishable_is-lEMyvXqit2OUOoYEkCg_3I8Tc3mK'};
+const SYNC_TIMEOUT_MS=8000,SYNC_PUSH_DELAY_MS=1500;
+let sbCode=null,syncReady=false,syncLoading=false,pushSeq=0,pushSent=0,pushBusy=false,pushTimer=0,forceLocal=false;
+try{sbCode=parseCode(location.search)}catch(e){}
+if(sbCode){
+  try{localStorage.setItem('bujak_code',sbCode)}catch(e){}
+  try{history.replaceState(null,'',location.pathname+location.hash)}catch(e){}
+}else{try{sbCode=parseCode('?t='+localStorage.getItem('bujak_code'))}catch(e){}}
+async function rpc(fn,args,keepalive){
+  const r=buildRpcRequest(SB,fn,args);
+  const ac=new AbortController(),to=setTimeout(()=>ac.abort(),SYNC_TIMEOUT_MS);
+  try{
+    const res=await fetch(r.url,Object.assign({},r.init,{signal:ac.signal,keepalive:!!keepalive}));
+    if(!res.ok)throw new Error('http '+res.status);
+    return await res.json();
+  }finally{clearTimeout(to)}
+}
+/* komunikat na ekranie startowym (#st-note) albo w grze (#msg) */
+function tell(t,ms){if(demo)$('st-note').textContent=t;else say(t,ms)}
+function showNote(label){
+  let seen=false;
+  try{seen=!!localStorage.getItem('bujak_note');if(!seen)localStorage.setItem('bujak_note','1')}catch(e){}
+  if(!seen)tell('Zapisujemy Twój postęp i czas gry pod pseudonimem „'+(label||'')+'". Chcesz to usunąć? Napisz do Radka.',10000);
+}
+async function syncStart(){
+  if(!sbCode||syncReady||syncLoading)return;
+  syncLoading=true;updStart();
+  let res=null;
+  try{res=await rpc('bujak_load',{p_code:sbCode})}catch(e){}
+  syncLoading=false;
+  try{
+    if(res&&res.ok===false){
+      sbCode=null;try{localStorage.removeItem('bujak_code')}catch(e){}
+      tell('Ten link nie jest już aktywny. Gra działa dalej, ale postęp zostaje tylko na tym urządzeniu.',9000);
+    }else if(res&&res.ok===true){
+      syncReady=true;
+      /* „Zeruj postęp" zrobione bez sieci: stan z serwera nie może wrócić, wygrywa lokalny */
+      const pick=forceLocal?'local':pickProgress(S,res.save);forceLocal=false;
+      if(pick==='remote'){S=Object.assign(defSave(),res.save);save();syncWeek();if(!demo)goFrontier();pushSent=pushSeq}
+      else if(pick==='local'){pushSeq++;pushNow(false)}
+      syncEvent('session_start');
+      showNote(res.label);
+    }
+  }catch(e){}
+  updStart();
+}
+function syncPush(){
+  if(!sbCode)return;
+  pushSeq++;
+  if(!syncReady){syncStart().catch(()=>{});return}
+  clearTimeout(pushTimer);pushTimer=setTimeout(()=>pushNow(false),SYNC_PUSH_DELAY_MS);
+}
+/* wysyła najnowszy zapis; gdy w trakcie wysyłki zmieniło się coś nowego, po sukcesie wysyła jeszcze raz */
+function pushNow(keepalive){
+  clearTimeout(pushTimer);
+  if(!sbCode||!syncReady||pushBusy||pushSent===pushSeq)return;
+  const seq=pushSeq;pushBusy=true;
+  rpc('bujak_save',{p_code:sbCode,p_data:S},keepalive).then(ok=>{if(ok===true)pushSent=seq}).catch(()=>{})
+    .then(()=>{pushBusy=false;if(pushSent===seq&&pushSeq!==seq)pushTimer=setTimeout(()=>pushNow(false),300)});
+}
+function syncEvent(kind,level){
+  if(!sbCode||!syncReady)return;
+  rpc('bujak_event',{p_code:sbCode,p_kind:kind,p_level:level===undefined?null:level}).catch(()=>{});
+}
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden')pushNow(true)});
 function weekNo(){const d=new Date();const days=Math.floor((d.getTime()-d.getTimezoneOffset()*60000)/86400000);return Math.floor((days-4)/7)}
 function syncWeek(){const wk=weekNo();if(!S.weekly||S.weekly.week!==wk){S.weekly={week:wk,round:0,lives:3,done:S.trophies.some(t=>t.w===wk)};save()}}
 const isBoss=n=>n%10===0;
@@ -357,7 +452,7 @@ ACT.weekly=()=>{syncWeek();if(S.weekly.done)return;hideTitle();loadWeekly()};
 ACT.goSk=v=>{hideTitle();closeModal();loadMain(+v)};
 ACT.pal=v=>{const i=+v;if(S.pals.includes(i)){S.pal=i;save();openMenu(false);return}
   if(S.drops>=30){S.drops-=30;S.pals.push(i);S.pal=i;save();updUI();openMenu(false)}else say('Za mało kropli (potrzeba 30💧).',2500)};
-ACT.reset=()=>{if(!menuArmed){openMenu(true);return}try{localStorage.removeItem(KEY);localStorage.removeItem('bujak_lvl')}catch(e){}S=defSave();syncWeek();closeModal();if(demo)updStart();else goFrontier()};
+ACT.reset=()=>{if(!menuArmed){openMenu(true);return}try{localStorage.removeItem(KEY);localStorage.removeItem('bujak_lvl')}catch(e){}S=defSave();forceLocal=!!sbCode&&!syncReady;save();syncWeek();closeModal();if(demo)updStart();else goFrontier()};
 ACT.dip=v=>{
   const tr=S.trophies[+v];if(!tr)return;
   openModal('<h2>Dyplom</h2><canvas class="dip" id="dipc" width="600" height="900"></canvas><p style="font-size:13px;color:#8a7f75">Aby się pochwalić, zrób zrzut ekranu dyplomu.</p><div class="chips" style="justify-content:center;margin-top:6px"><button data-a="close">Zamknij</button></div>',()=>{dipCanvas=$('dipc');drawDiploma(dipCanvas.getContext('2d'),tr)});
@@ -365,10 +460,12 @@ ACT.dip=v=>{
 
 /* ===== ekran startowy ===== */
 function showTitle(){closeModal();demo=true;document.body.classList.add('title');$('start').classList.add('on');updStart();nextDemo()}
-function hideTitle(){demo=false;clearTimeout(demoTimer);document.body.classList.remove('title');$('start').classList.remove('on')}
+function hideTitle(){demo=false;clearTimeout(demoTimer);document.body.classList.remove('title');$('start').classList.remove('on');$('st-note').textContent=''}
 function updStart(){
   syncWeek();const w=S.weekly;
-  $('st-play').textContent=(S.frontier>1||S.skipped.length)?'Kontynuuj · poziom '+S.frontier:'Graj';
+  /* dopóki trwa wczytywanie zapisu z serwera (najwyżej SYNC_TIMEOUT_MS), przyciski ekranu startowego są nieaktywne */
+  ['st-play','st-week','st-menu'].forEach(id=>{$(id).disabled=syncLoading});
+  $('st-play').textContent=syncLoading?'Wczytuję postęp…':(S.frontier>1||S.skipped.length)?'Kontynuuj · poziom '+S.frontier:'Graj';
   $('st-week').textContent=w.done?'🌸 Kwiat zdobyty ✓':'🌸 Kwiat tygodnia'+(w.round?' '+w.round+'/10':'');
   $('st-foot').textContent='💧 '+S.drops+' · 🪴 '+S.trophies.length+' · prototyp v3';
 }
@@ -459,7 +556,7 @@ function win(){
     const w=S.weekly;w.round++;
     if(w.round>=10){
       const fi=((w.week%FLOWERS.length)+FLOWERS.length)%FLOWERS.length,tr={w:w.week,f:fi};
-      w.done=true;w.round=9;S.trophies.push(tr);S.drops+=20;save();updUI();
+      w.done=true;w.round=9;S.trophies.push(tr);S.drops+=20;save();updUI();syncEvent('week_done');
       setTimeout(()=>ACT.dip(S.trophies.length-1),700);
       setTimeout(()=>{const h=mc.querySelector('h2');if(h)h.textContent='Zdobyłeś kwiat: '+FLOWERS[fi].nm+'! (+20💧)'},760);
     }else{
@@ -475,7 +572,7 @@ function win(){
   if(was)S.skipped=S.skipped.filter(x=>x!==cur);else if(cur===S.frontier)S.frontier++;
   let gift=null;
   if(boss){gift=giveGift();gain+=gift.drops}
-  S.drops+=gain;lastGain=gain;save();updUI();
+  S.drops+=gain;lastGain=gain;save();updUI();syncEvent('level_done',cur);
   let h='<h2>'+(boss?'Boss pokonany!':throws===1?'Za pierwszym razem!':'Pięknie!')+'</h2><div class="stars">'+st+'</div><p>+'+gain+'💧'+(bonusNow?' (w tym ukryty kwiat +5)':'')+'</p>';
   if(gift)h+='<p>🎁 Prezent za bossa: '+gift.drops+'💧'+(gift.pal!==null?' i kolor farby „'+PALS[gift.pal].n+'"':'')+'</p>';
   if(was)h+='<p style="color:#8a7f75;font-size:13px">Pominięty poziom nadrobiony.</p>';
@@ -647,6 +744,7 @@ function draw(){
 let last=performance.now();
 function frame(now){const dt=Math.min(0.05,(now-last)/1000);last=now;step(dt);draw();requestAnimationFrame(frame)}
 syncWeek();if(location.hash==='#debug')goFrontier();else showTitle();
+syncStart().catch(()=>{});
 if(location.hash==='#debug')window.__b={home:()=>showTitle(),solve:()=>{handles=level.solution.map(x=>({...x}))},bad:()=>{handles=[{...level.hazards[0]}]},st:()=>({mode,cur,state,S,lvl:level.n,two:level.two})};
 requestAnimationFrame(frame);
 })();
